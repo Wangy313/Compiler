@@ -1,0 +1,36 @@
+fun @main(): i32 {
+%entry:
+  %0 = alloc i32
+  store 0, %0
+  %1 = alloc i32
+  store 0, %1
+  jump %while_entry_0
+%while_entry_0:
+  %2 = load %0
+  %3 = lt %2, 10
+  br %3, %while_body_0, %while_end_0
+%while_body_0:
+  %4 = load %0
+  %5 = add %4, 1
+  store %5, %0
+  %6 = load %0
+  %7 = eq %6, 3
+  br %7, %then_1, %end_1
+%then_1:
+  jump %while_entry_0
+%end_1:
+  %8 = load %0
+  %9 = eq %8, 7
+  br %9, %then_2, %end_2
+%then_2:
+  jump %while_end_0
+%end_2:
+  %10 = load %1
+  %11 = load %0
+  %12 = add %10, %11
+  store %12, %1
+  jump %while_entry_0
+%while_end_0:
+  %13 = load %1
+  ret %13
+}

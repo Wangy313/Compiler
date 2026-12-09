@@ -45,8 +45,8 @@ CXXFLAGS += -I$(INC_DIR)
 LDFLAGS += -L$(LIB_DIR) -lkoopa
 
 # Source files & target files
-FB_SRCS := $(patsubst $(SRC_DIR)/%.l, $(BUILD_DIR)/%.lex$(FB_EXT), $(shell find $(SRC_DIR) -name "*.l"))
-FB_SRCS += $(patsubst $(SRC_DIR)/%.y, $(BUILD_DIR)/%.tab$(FB_EXT), $(shell find $(SRC_DIR) -name "*.y"))
+FB_SRCS := $(BUILD_DIR)/sysy.lex$(FB_EXT) $(BUILD_DIR)/sysy.tab$(FB_EXT)
+PARSER_HEADER := sysy.tab$(if $(filter .cpp,$(FB_EXT)),.hpp,.h)
 SRCS := $(FB_SRCS) $(shell find $(SRC_DIR) -name "*.c" -or -name "*.cpp" -or -name "*.cc")
 OBJS := $(patsubst $(SRC_DIR)/%.c, $(BUILD_DIR)/%.c.o, $(SRCS))
 OBJS := $(patsubst $(SRC_DIR)/%.cpp, $(BUILD_DIR)/%.cpp.o, $(OBJS))
@@ -85,14 +85,15 @@ $(BUILD_DIR)/%.cpp.o: $(BUILD_DIR)/%.cpp; $(cxx_recipe)
 $(BUILD_DIR)/%.cc.o: $(SRC_DIR)/%.cc; $(cxx_recipe)
 
 # Flex
-$(BUILD_DIR)/%.lex$(FB_EXT): $(SRC_DIR)/%.l
+$(BUILD_DIR)/sysy.lex$(FB_EXT).o: $(BUILD_DIR)/$(PARSER_HEADER)
+$(BUILD_DIR)/%.lex$(FB_EXT): $(SRC_DIR)/front/%.l
 	mkdir -p $(dir $@)
 	$(FLEX) $(FFLAGS) -o $@ $<
 
 # Bison
-$(BUILD_DIR)/%.tab$(FB_EXT): $(SRC_DIR)/%.y
+$(BUILD_DIR)/sysy.tab$(FB_EXT) $(BUILD_DIR)/$(PARSER_HEADER) &: $(SRC_DIR)/front/sysy.y
 	mkdir -p $(dir $@)
-	$(BISON) $(BFLAGS) -o $@ $<
+	$(BISON) $(BFLAGS) -o $(BUILD_DIR)/sysy.tab$(FB_EXT) $<
 
 
 .PHONY: clean

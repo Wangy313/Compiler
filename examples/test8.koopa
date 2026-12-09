@@ -1,0 +1,17 @@
+decl @getint(): i32
+decl @getch(): i32
+decl @putint(i32)
+decl @putch(i32)
+
+global @g = alloc i32, 10
+fun @main(): i32 {
+%entry:
+  %0 = alloc i32
+  store 20, %0
+  %1 = load %0
+  %2 = add %1, 5
+  store %2, %0
+  %3 = load %0
+  ret %3
+}
+

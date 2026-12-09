@@ -1,0 +1,15 @@
+fun @main(): i32 {
+%entry:
+  %0 = alloc i32
+  store 1, %0
+  %1 = alloc i32
+  store 2, %1
+  %2 = alloc i32
+  store 2, %2
+  %3 = load %1
+  %4 = load %2
+  %5 = add %3, %4
+  store %5, %1
+  %6 = load %1
+  ret %6
+}
