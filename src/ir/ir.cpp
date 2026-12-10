@@ -50,6 +50,10 @@ class Generator {
         functions.emplace("putint", FunctionInfo{true, 1, {}});
         functions.emplace("putch", FunctionInfo{true, 1, {}});
 
+        // 新增计时函数
+        functions.emplace("starttime", FunctionInfo{true, 0, {}});
+        functions.emplace("stoptime", FunctionInfo{true, 0, {}});
+
         // getarray(int a[])
         ParamInfo getarray_param;
         getarray_param.is_array = true;
@@ -68,6 +72,11 @@ class Generator {
         out << "decl @putch(i32)\n";
         out << "decl @getarray(*i32): i32\n";
         out << "decl @putarray(i32, *i32)\n";
+
+        // 新增计时函数声明
+        out << "decl @starttime()\n";
+        out << "decl @stoptime()\n";
+
         out << "\n";
     }
 

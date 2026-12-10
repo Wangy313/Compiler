@@ -51,6 +51,8 @@ int main(int argc, const char* argv[]) {
         out << koopa_ir;
     } else if (std::string(mode) == "-riscv") {
         riscv_backend::GenerateRiscv(koopa_ir, out);
+    } else if (std::string(mode) == "-perf") {
+        riscv_backend::GenerateRiscv(koopa_ir, out, true);
     } else {
         std::cerr << "Unknown mode\n";
         return 1;
