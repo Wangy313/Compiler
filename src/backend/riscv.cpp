@@ -1,13 +1,17 @@
+#include "riscv.hpp"
+#include "analysis/cfg.hpp"
+#include "analysis/liveness.hpp"
+#include "koopa.h"
+
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-
-#include "koopa.h"
-#include "riscv.hpp"
 
 namespace riscv_backend {
 
@@ -20,11 +24,13 @@ struct Context {
     int32_t stack_size = 0;                                     // 实际需要的栈空间大小
     int32_t frame_size = 0;                                     // 对齐后的栈帧大小
     std::string func_name;                                      // 当前函数名称
-    int32_t ra_offset = 0;                        // ra 在当前栈帧中的保存位置
-    int32_t outgoing_size = 0;                    // 出站参数区大小
-    bool enable_reg_cache = false;                // 是否开启寄存器缓存
-    std::array<koopa_raw_value_t, 4> reg_cache{}; // 寄存器与 IR Value 的映射
-    size_t next_victim = 0;                       // 循环替换的位置
+    int32_t ra_offset = 0;                              // ra 在当前栈帧中的保存位置
+    int32_t outgoing_size = 0;                          // 出站参数区大小
+    bool enable_reg_cache = false;                      // 是否开启寄存器缓存
+    std::array<koopa_raw_value_t, 4> reg_cache{};       // 寄存器与 IR Value 的映射
+    size_t next_victim = 0;                             // 循环替换的位置
+    const analysis::LivenessResult* liveness = nullptr; // 当前函数的活跃变量分析结果
+    const analysis::ValueSet* live_after = nullptr; // 当前 IR 指令执行后的活跃变量集合
 };
 
 inline void Visit(const koopa_raw_program_t& program, Context& ctx);
@@ -184,9 +190,27 @@ inline void SpillCachedReg(size_t index, Context& ctx) {
     ctx.reg_cache[index] = nullptr;
 }
 
+// 释放已经失活的寄存器，无须写回栈帧
+inline void ReleaseDeadRegisters(Context& ctx) {
+    if (!ctx.enable_reg_cache || ctx.live_after == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < ctx.reg_cache.size(); ++i) {
+        auto value = ctx.reg_cache[i];
+        if (value == nullptr) {
+            continue;
+        }
+        if (ctx.live_after->find(value) == ctx.live_after->end()) {
+            // 直接释放，不执行 Spill
+            ctx.reg_cache[i] = nullptr;
+        }
+    }
+}
+
 // 将寄存器缓存全部写回内存
 inline void FlushRegCache(Context& ctx) {
-    for (size_t i = 0; i < ctx.reg_cache.size(); i++) {
+    ReleaseDeadRegisters(ctx);                          // 先释放不再活跃的值
+    for (size_t i = 0; i < ctx.reg_cache.size(); i++) { // 只写回剩余的活跃值
         SpillCachedReg(i, ctx);
     }
     ClearRegCache(ctx);
@@ -212,8 +236,13 @@ inline void SaveResult(koopa_raw_value_t result, const std::string& src, Context
         StoreStack(ctx.stack_slots.at(result), src, ctx);
         return;
     }
-    // t2 可能被 Spill 时的大偏移地址计算覆盖
-    assert(src != "t2");
+    // 当前指令的操作数已经使用完毕
+    ReleaseDeadRegisters(ctx);
+
+    // 如果计算结果后续不会使用，无须为其分配缓存寄存器
+    if (ctx.live_after != nullptr && ctx.live_after->find(result) == ctx.live_after->end()) {
+        return;
+    }
     // 分配寄存器
     int index = AllocateReg(ctx);
     std::string dest = CACHE_REGS[index];
@@ -419,6 +448,42 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     if (func->bbs.len == 0) {
         return;
     }
+
+    // CFG 和 Liveness 调试代码
+    // bool dump_cfg = std::getenv("SYSY_DUMP_CFG") != nullptr;
+    // bool dump_liveness = std::getenv("SYSY_DUMP_LIVENESS") != nullptr;
+    // if (dump_cfg || dump_liveness) {
+    //     auto cfg = analysis::BuildCFG(func);
+    //     if (dump_cfg) {
+    //         analysis::DumpCFG(cfg, std::cerr);
+    //     }
+    //     if (dump_liveness) {
+    //         auto result = analysis::AnalyzeLiveness(cfg);
+    //         analysis::DumpLiveness(cfg, result, std::cerr);
+    //     }
+    // }
+
+    bool dump_cfg = std::getenv("SYSY_DUMP_CFG") != nullptr;
+    bool dump_liveness = std::getenv("SYSY_DUMP_LIVENESS") != nullptr;
+    analysis::LivenessResult liveness;
+    ctx.liveness = nullptr;
+    ctx.live_after = nullptr;
+    if (ctx.enable_reg_cache || dump_cfg || dump_liveness) {
+        auto cfg = analysis::BuildCFG(func);
+        if (dump_cfg) {
+            analysis::DumpCFG(cfg, std::cerr);
+        }
+        if (ctx.enable_reg_cache || dump_liveness) {
+            liveness = analysis::AnalyzeLiveness(cfg);
+            if (dump_liveness) {
+                analysis::DumpLiveness(cfg, liveness, std::cerr);
+            }
+        }
+        if (ctx.enable_reg_cache) {
+            ctx.liveness = &liveness;
+        }
+    }
+
     AllocateStackSlots(func, ctx); // 计算栈空间
     assert(func->name[0] == '@');
     std::string name = func->name + 1; // 生成函数标签
@@ -447,21 +512,29 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
         }
     }
     Visit(func->bbs, ctx);
+    ctx.live_after = nullptr;
+    ctx.liveness = nullptr;
 }
 
-/*
-    const char *name;       // 基础块的名字，比如 "@entry", "@if_then" 等
-    koopa_raw_slice_t insts; // 基础块内的指令列表 (Instructions)
-    koopa_raw_slice_t used_by; // 谁使用了它（通常用于高级分析，基本用不到）
-    基本块
-*/
+// 基本块
 inline void Visit(const koopa_raw_basic_block_t& bb, Context& ctx) {
     for (auto value : ctx.reg_cache) {
         assert(value == nullptr);
     }
-    std::string name = bb->name + 1; // 获取基本块名称，去掉开头的 %
-    ctx.out << ".L" << ctx.func_name << "_" << name << ":\n"; // 生成基本块标签
-    Visit(bb->insts, ctx);                                    // 遍历基本块中的所有指令
+
+    std::string name = bb->name + 1;
+    ctx.out << ".L" << ctx.func_name << "_" << name << ":\n";
+
+    for (size_t i = 0; i < bb->insts.len; ++i) {
+        auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[i]);
+        // 获取当前指令的 LiveAfter
+        ctx.live_after = ctx.liveness ? &ctx.liveness->live_after.at(inst) : nullptr;
+        // 生成当前指令的汇编
+        Visit(inst, ctx);
+        // 当前指令执行结束后，释放失活值
+        ReleaseDeadRegisters(ctx);
+        ctx.live_after = nullptr;
+    }
 }
 
 /*
