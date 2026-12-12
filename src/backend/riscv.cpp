@@ -1,7 +1,9 @@
 #include "riscv.hpp"
 #include "analysis/cfg.hpp"
+#include "analysis/live_interval.hpp"
 #include "analysis/liveness.hpp"
 #include "koopa.h"
+#include "linear_scan.hpp"
 
 #include <array>
 #include <cassert>
@@ -31,6 +33,9 @@ struct Context {
     size_t next_victim = 0;                             // 循环替换的位置
     const analysis::LivenessResult* liveness = nullptr; // 当前函数的活跃变量分析结果
     const analysis::ValueSet* live_after = nullptr; // 当前 IR 指令执行后的活跃变量集合
+    const LinearScanResult* lsra = nullptr;         // 当前函数的全局寄存器分配结果
+    // callee-saved 寄存器在栈帧中的保存位置
+    std::unordered_map<std::string, int32_t> saved_reg_slots;
 };
 
 inline void Visit(const koopa_raw_program_t& program, Context& ctx);
@@ -73,8 +78,10 @@ inline void ClearRegCache(Context& ctx) {
 // 计算栈空间
 inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
     ctx.stack_slots.clear();
+    ctx.saved_reg_slots.clear();
     ctx.stack_size = 0;
     ctx.outgoing_size = 0;
+
     size_t max_outgoing_args = 0;
     ClearRegCache(ctx);
     for (size_t i = 0; i < func->bbs.len; i++) {
@@ -125,8 +132,19 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
             }
         }
     }
+    // 为 ra 分配空间
     ctx.ra_offset = ctx.stack_size;
     ctx.stack_size += 4;
+
+    // 为实际使用的 callee-saved 寄存器分配内存空间
+    if (ctx.lsra != nullptr) {
+        for (const auto& reg : ctx.lsra->used_regs) {
+            ctx.saved_reg_slots[reg] = ctx.stack_size;
+            ctx.stack_size += 4;
+        }
+    }
+
+    // 保持 16 字节栈帧对齐
     ctx.frame_size = (ctx.stack_size + 15) / 16 * 16;
 }
 
@@ -229,8 +247,24 @@ inline int AllocateReg(Context& ctx) {
     return static_cast<int>(victim);                                // 返回腾出的寄存器
 }
 
-// 统一的结果保存 缓存寄存器
+// 结果保存
 inline void SaveResult(koopa_raw_value_t result, const std::string& src, Context& ctx) {
+    // V3：使用 Linear Scan 分配结果
+    if (ctx.lsra != nullptr) {
+        const auto& loc = ctx.lsra->locations.at(result);
+        if (loc.IsSpilled()) {
+            // LSRA 将该 Value 分配到栈上
+            int32_t offset = ctx.stack_slots.at(result);
+            StoreStack(offset, src, ctx);
+        } else {
+            // LSRA 将该 Value 分配到物理寄存器
+            const auto& dest = ctx.lsra->registers.at(loc.reg);
+            if (dest != src) {
+                ctx.out << "  mv " << dest << ", " << src << "\n";
+            }
+        }
+        return;
+    }
     // 未开启寄存器缓存，使用原有策略
     if (!ctx.enable_reg_cache) {
         StoreStack(ctx.stack_slots.at(result), src, ctx);
@@ -238,7 +272,6 @@ inline void SaveResult(koopa_raw_value_t result, const std::string& src, Context
     }
     // 当前指令的操作数已经使用完毕
     ReleaseDeadRegisters(ctx);
-
     // 如果计算结果后续不会使用，无须为其分配缓存寄存器
     if (ctx.live_after != nullptr && ctx.live_after->find(result) == ctx.live_after->end()) {
         return;
@@ -266,6 +299,20 @@ inline void LoadValue(koopa_raw_value_t value, const std::string& dest, Context&
     // 当前阶段不支持将 alloc 产生的指针作为普通整数操作数
     if (value->kind.tag == KOOPA_RVT_ALLOC) {
         throw std::runtime_error("Unsupported pointer operand");
+    }
+    // V3：根据 Linear Scan 结果读取 Value
+    if (ctx.lsra != nullptr) {
+        const auto& loc = ctx.lsra->locations.at(value);
+        if (loc.IsSpilled()) {
+            int32_t offset = ctx.stack_slots.at(value);
+            LoadStack(offset, dest, ctx);
+        } else {
+            const auto& src = ctx.lsra->registers.at(loc.reg);
+            if (src != dest) {
+                ctx.out << "  mv " << dest << ", " << src << "\n";
+            }
+        }
+        return;
     }
     // 优先查询寄存器缓存
     if (ctx.enable_reg_cache) {
@@ -435,51 +482,56 @@ inline void Visit(const koopa_raw_slice_t& slice, Context& ctx) {
     }
 }
 
-/*
-    koopa_raw_function_t
-    koopa_raw_type_t type;                // 函数的类型（包含返回类型和参数类型）
-    const char *name;                     // 函数的名字（比如 "@main"）
-    koopa_raw_slice_t params;             // 函数的参数列表
-    koopa_raw_slice_t bbs;                // 函数内的所有基础块（Basic Blocks）
-    const koopa_raw_value_t return_value; // （如果是表达式函数）返回值
-    处理函数
-*/
+// 函数
 inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     if (func->bbs.len == 0) {
         return;
     }
 
-    // CFG 和 Liveness 调试代码
-    // bool dump_cfg = std::getenv("SYSY_DUMP_CFG") != nullptr;
-    // bool dump_liveness = std::getenv("SYSY_DUMP_LIVENESS") != nullptr;
-    // if (dump_cfg || dump_liveness) {
-    //     auto cfg = analysis::BuildCFG(func);
-    //     if (dump_cfg) {
-    //         analysis::DumpCFG(cfg, std::cerr);
-    //     }
-    //     if (dump_liveness) {
-    //         auto result = analysis::AnalyzeLiveness(cfg);
-    //         analysis::DumpLiveness(cfg, result, std::cerr);
-    //     }
-    // }
-
+    // 调试代码
     bool dump_cfg = std::getenv("SYSY_DUMP_CFG") != nullptr;
     bool dump_liveness = std::getenv("SYSY_DUMP_LIVENESS") != nullptr;
+    bool dump_intervals = std::getenv("SYSY_DUMP_INTERVALS") != nullptr;
+    bool dump_lsra = std::getenv("SYSY_DUMP_LSRA") != nullptr;
+    // 是否实际使用 LSRA 生成汇编
+    bool use_lsra = ctx.enable_reg_cache && std::getenv("SYSY_USE_LSRA") != nullptr;
+
+    // 保证分析结果在整个函数代码生成期间有效
     analysis::LivenessResult liveness;
+    LinearScanResult allocation;
+
     ctx.liveness = nullptr;
     ctx.live_after = nullptr;
-    if (ctx.enable_reg_cache || dump_cfg || dump_liveness) {
+    ctx.lsra = nullptr;
+
+    if (ctx.enable_reg_cache || dump_cfg || dump_liveness || dump_intervals || dump_lsra) {
         auto cfg = analysis::BuildCFG(func);
         if (dump_cfg) {
             analysis::DumpCFG(cfg, std::cerr);
         }
-        if (ctx.enable_reg_cache || dump_liveness) {
+        if (ctx.enable_reg_cache || dump_liveness || dump_intervals || dump_lsra) {
             liveness = analysis::AnalyzeLiveness(cfg);
             if (dump_liveness) {
                 analysis::DumpLiveness(cfg, liveness, std::cerr);
             }
+            if (dump_intervals || dump_lsra || use_lsra) {
+                auto intervals = analysis::BuildLiveIntervals(cfg, liveness);
+                if (dump_intervals) {
+                    analysis::DumpLiveIntervals(cfg, intervals, std::cerr);
+                }
+                if (dump_lsra || use_lsra) {
+                    allocation = AllocateLinearScan(intervals);
+                    if (dump_lsra) {
+                        DumpLinearScan(intervals, allocation, std::cerr);
+                    }
+                }
+            }
         }
-        if (ctx.enable_reg_cache) {
+        if (use_lsra) {
+            // V3：全局寄存器分配
+            ctx.lsra = &allocation;
+        } else if (ctx.enable_reg_cache) {
+            // V2：局部寄存器分配
             ctx.liveness = &liveness;
         }
     }
@@ -492,28 +544,39 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     ctx.out << name << ":\n";
     AdjustSp(-ctx.frame_size, ctx);       // 分配栈帧
     StoreStack(ctx.ra_offset, "ra", ctx); // 保存 ra
+    // 保存当前函数使用的 callee-saved 寄存器
+    if (ctx.lsra != nullptr) {
+        for (const auto& reg : ctx.lsra->used_regs) {
+            int32_t offset = ctx.saved_reg_slots.at(reg);
+            StoreStack(offset, reg, ctx);
+        }
+    }
     // 接收函数参数
     for (size_t i = 0; i < func->params.len; i++) {
         auto param = reinterpret_cast<koopa_raw_value_t>(func->params.buffer[i]);
-        // 当前形参在本函数栈帧中的位置
         int32_t dest_offset = ctx.stack_slots.at(param);
         if (i < 8) {
-            // 前 8 个参数：从 a0-a7 接收
             std::string reg = "a" + std::to_string(i);
-            StoreStack(dest_offset, reg, ctx);
+            if (ctx.lsra != nullptr) {
+                SaveResult(param, reg, ctx);
+            } else {
+                StoreStack(dest_offset, reg, ctx);
+            }
         } else {
-            // 第 9 个及之后的参数：从调用者栈空间接收
-            // 本函数分配栈帧后，
-            // 调用者传入的第 9 个参数位于 frame_size(sp)
             int32_t src_offset = ctx.frame_size + static_cast<int32_t>((i - 8) * 4);
             LoadStack(src_offset, "t0", ctx);
-            // 保存到当前函数形参对应的栈槽
-            StoreStack(dest_offset, "t0", ctx);
+            if (ctx.lsra != nullptr) {
+                SaveResult(param, "t0", ctx);
+            } else {
+                StoreStack(dest_offset, "t0", ctx);
+            }
         }
     }
     Visit(func->bbs, ctx);
+
     ctx.live_after = nullptr;
     ctx.liveness = nullptr;
+    ctx.lsra = nullptr;
 }
 
 // 基本块
