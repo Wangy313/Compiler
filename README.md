@@ -1,13 +1,20 @@
 # SysY 编译器
 
-这是我在北大编译实践课程中用 C++17 实现的 SysY 编译器。前端用 Flex 和 Bison 构建抽象语法树（AST），中间层生成 Koopa IR，后端通过 libkoopa 读取 IR 并生成 RV32IM 汇编。优化模式按函数构建控制流图、分析值的活跃性，用分析结果指导基本块内的寄存器缓存。[课程讲义](https://pku-minic.github.io/online-doc/#/)
+我用 C++17 实现了一个将 SysY 源程序编译成 RV32IM 汇编的编译器。前端用 Flex 和 Bison 构建抽象语法树（AST），中间层处理作用域、常量求值和控制流，生成 Koopa IR。后端通过 libkoopa 读取 IR，再为每个函数分配栈空间和寄存器。
+
+开发过程中，我保留了几种不同的代码生成方式，方便拿同一段程序比较寄存器分配对访存次数和栈帧大小的影响。[寄存器分配开发笔记](doc/regAllocate.md)
 
 ## 构建与使用
 
-在课程的 [compiler-dev 开发环境](https://github.com/pku-minic/compiler-dev) 中，进入仓库根目录后运行以下命令。示例程序把局部数组 `{1, 2}` 传给函数 `f`，读取 `arr[1]` 并返回 `2`。
+构建依赖 GNU Make、支持 C++17 的 Clang++、Flex、Bison 和 libkoopa。在仓库根目录运行 `make`，默认生成 `build/compiler`。如果手动安装了 libkoopa，可按实际安装位置指定头文件和库目录。
 
 ```sh
-make
+make INC_DIR=/path/to/koopa/include LIB_DIR=/path/to/koopa/lib
+```
+
+下面用 [数组传参示例](examples/test9.3.c) 生成三份输出。程序把局部数组 `{1, 2}` 传给函数 `f`，读取 `arr[1]` 并返回 `2`。
+
+```sh
 ./build/compiler -koopa examples/test9.3.c -o build/array.koopa
 ./build/compiler -riscv examples/test9.3.c -o build/array.s
 ./build/compiler -perf  examples/test9.3.c -o build/array.perf.s
@@ -17,9 +24,9 @@ make
 | --- | --- |
 | `-koopa` | Koopa IR 文本，便于查看基本块、函数调用和数组地址计算 |
 | `-riscv` | 基准 RISC-V 汇编，使用栈槽保存中间结果 |
-| `-perf` | 使用活跃性分析和基本块内寄存器缓存生成的 RISC-V 汇编 |
+| `-perf` | 默认使用活跃性分析和基本块内寄存器缓存，可切换到函数级线性扫描分配 |
 
-三个模式都会把 AST 打印到标准输出，`-o` 指定的文件保存 IR 或汇编。单独配置构建环境时需要 GNU Make、Clang/Clang++、Flex、Bison 和 libkoopa。可以通过 `INC_DIR` 指定包含 `koopa.h` 的目录，通过 `LIB_DIR` 指定 libkoopa 库目录，通过 `BUILD_DIR` 自定义构建目录。
+三个模式都会把 AST 打印到标准输出，`-o` 指定的文件保存 IR 或汇编。构建时可以用 `BUILD_DIR` 自定义输出目录。
 
 ## 已实现的语言特性
 
@@ -28,7 +35,9 @@ make
 - 支持一维和多维数组、嵌套初始化列表、缺省元素补零、动态下标读写，以及数组和子数组传参。普通数组逐维使用 `getelemptr` 计算地址，数组形参的第一维使用 `getptr`。
 - 可生成对 `getint`、`getch`、`getarray`、`putint`、`putch`、`putarray`、`starttime` 和 `stoptime` 的调用。使用这些接口的汇编程序在链接时需要相应的运行时实现。
 
-## 后端如何减少访存
+## 寄存器分配
+
+### 基本块内的寄存器缓存
 
 以数组读取为例，基准模式先计算元素地址，把地址写入栈槽，执行下一条 `load` 时再从栈槽取回地址。`-perf` 使用 `t3` 至 `t6` 缓存 Koopa 中间值，下一条指令可以直接使用缓存的地址。读取数组元素本身仍需访问内存。
 
@@ -39,6 +48,19 @@ make
 ```sh
 grep -Ec '^[[:space:]]*(lw|sw)[[:space:]]' build/array.s build/array.perf.s
 ```
+
+### 函数级线性扫描分配
+
+为了让中间值跨越分支和函数调用，我在后端加入了线性扫描寄存器分配（LSRA）。后端根据活跃区间复用 `s0`～`s11`，为溢出的值分配栈槽。已分到寄存器的 SSA 值可以省去对应的栈槽，局部数组等内存对象仍按实际大小分配空间。
+
+下面的命令启用 LSRA，并把分配表和栈帧信息写入 `build/cross.log`。
+
+```sh
+SYSY_USE_LSRA=1 SYSY_DUMP_LSRA=1 SYSY_DUMP_STACK=1 \
+  ./build/compiler -perf examples/interval_cross_block.c -o build/cross.s 2>build/cross.log
+```
+
+这个例子计算 `add(getint(), getint() && getint())`。第一个实参要等第二个实参完成短路求值后才能传给 `add`。在 `main` 的分配表里，`v#0 [3, 22] -> s0` 表示这个值在位置 3 到 22 之间占用 `s0`。到位置 23，调用结果就能复用它。
 
 ## 查看控制流图与活跃性
 
@@ -61,5 +83,7 @@ SYSY_DUMP_LIVENESS=1 ./build/compiler -perf examples/liveness_test.c -o build/ex
 | [src/ir/](src/ir/) | 符号表、常量求值、数组初始化和 Koopa IR 生成 |
 | [src/analysis/cfg.cpp](src/analysis/cfg.cpp) | 从基本块的终结指令构建前驱、后继关系，输出控制流图 |
 | [src/analysis/liveness.cpp](src/analysis/liveness.cpp) | 在控制流图上反向迭代计算块级活跃集合，再逆序扫描得到每条指令的 `LiveAfter` |
+| [src/analysis/live_interval.cpp](src/analysis/live_interval.cpp) | 为指令编号，结合操作数和活跃集合构建区间 |
+| [src/backend/linear_scan.cpp](src/backend/linear_scan.cpp) | 按区间起点分配寄存器，处理区间过期和溢出 |
 | [src/backend/riscv.cpp](src/backend/riscv.cpp) | 函数栈帧、调用约定、指令翻译和寄存器缓存 |
-| [examples/](examples/) | 按课程阶段整理的 SysY 示例，以及对应的 IR 或汇编输出 |
+| [examples/](examples/) | 数组、控制流、跨块传参和寄存器压力测试等示例 |

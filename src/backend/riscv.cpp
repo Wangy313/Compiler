@@ -75,6 +75,18 @@ inline void ClearRegCache(Context& ctx) {
     ctx.next_victim = 0;
 }
 
+// 判断 Value 是否已经分配到物理寄存器
+inline bool HasRegisterLocation(koopa_raw_value_t value, const Context& ctx) {
+    if (ctx.lsra == nullptr) {
+        return false;
+    }
+    auto it = ctx.lsra->locations.find(value);
+    if (it == ctx.lsra->locations.end()) {
+        return false;
+    }
+    return !it->second.IsSpilled();
+}
+
 // 计算栈空间
 inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
     ctx.stack_slots.clear();
@@ -107,26 +119,28 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
     ctx.stack_size = ctx.outgoing_size;
     for (size_t i = 0; i < func->params.len; i++) {
         auto param = reinterpret_cast<koopa_raw_value_t>(func->params.buffer[i]);
+        // 已分配到物理寄存器，无须栈槽
+        if (HasRegisterLocation(param, ctx)) {
+            continue;
+        }
         ctx.stack_slots[param] = ctx.stack_size;
         ctx.stack_size += 4;
     }
+
     for (size_t i = 0; i < func->bbs.len; i++) {
         auto bb = reinterpret_cast<koopa_raw_basic_block_t>(func->bbs.buffer[i]);
         for (size_t j = 0; j < bb->insts.len; j++) {
             auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[j]);
             if (inst->kind.tag == KOOPA_RVT_ALLOC) {
-                // alloc：局部变量或局部数组
-                // 记录该对象在栈帧中的起始偏移
+                // alloc 是实际内存对象，必须保留
                 ctx.stack_slots[inst] = ctx.stack_size;
-                // alloc 的结果类型是指针，需要获取指针指向的对象类型
-                if (inst->ty->tag != KOOPA_RTT_POINTER) {
-                    throw std::runtime_error("Invalid alloc type");
-                }
-                auto alloc_type = inst->ty->data.pointer.base;
-                // 根据实际对象类型分配空间
-                ctx.stack_size += GetTypeSize(alloc_type);
+                ctx.stack_size += GetTypeSize(inst->ty->data.pointer.base);
             } else if (inst->ty->tag != KOOPA_RTT_UNIT) {
-                // 普通 IR 计算结果、指针结果等仍然占用 4 Bytes
+                // 寄存器中的 Value 无须栈槽
+                if (HasRegisterLocation(inst, ctx)) {
+                    continue;
+                }
+                // 仅为需要栈空间的 Value 分配栈槽
                 ctx.stack_slots[inst] = ctx.stack_size;
                 ctx.stack_size += 4;
             }
@@ -146,6 +160,15 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
 
     // 保持 16 字节栈帧对齐
     ctx.frame_size = (ctx.stack_size + 15) / 16 * 16;
+
+    if (std::getenv("SYSY_DUMP_STACK") != nullptr) {
+        std::cerr << "Function: " << func->name << "\n"
+                  << "  Stack slots: " << ctx.stack_slots.size() << "\n"
+                  << "  Stack size: " << ctx.stack_size << " bytes\n"
+                  << "  Frame size: " << ctx.frame_size << " bytes\n"
+                  << "  Outgoing size: " << ctx.outgoing_size << " bytes\n"
+                  << "  Saved registers: " << ctx.saved_reg_slots.size() << "\n";
+    }
 }
 
 // 修改栈指针
@@ -210,6 +233,9 @@ inline void SpillCachedReg(size_t index, Context& ctx) {
 
 // 释放已经失活的寄存器，无须写回栈帧
 inline void ReleaseDeadRegisters(Context& ctx) {
+    if (ctx.lsra != nullptr) {
+        return;
+    }
     if (!ctx.enable_reg_cache || ctx.live_after == nullptr) {
         return;
     }
@@ -227,6 +253,9 @@ inline void ReleaseDeadRegisters(Context& ctx) {
 
 // 将寄存器缓存全部写回内存
 inline void FlushRegCache(Context& ctx) {
+    if (ctx.lsra != nullptr) { // LSRA 不使用局部寄存器缓存
+        return;
+    }
     ReleaseDeadRegisters(ctx);                          // 先释放不再活跃的值
     for (size_t i = 0; i < ctx.reg_cache.size(); i++) { // 只写回剩余的活跃值
         SpillCachedReg(i, ctx);
@@ -554,24 +583,23 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     // 接收函数参数
     for (size_t i = 0; i < func->params.len; i++) {
         auto param = reinterpret_cast<koopa_raw_value_t>(func->params.buffer[i]);
-        int32_t dest_offset = ctx.stack_slots.at(param);
+        std::string src;
         if (i < 8) {
-            std::string reg = "a" + std::to_string(i);
-            if (ctx.lsra != nullptr) {
-                SaveResult(param, reg, ctx);
-            } else {
-                StoreStack(dest_offset, reg, ctx);
-            }
+            src = "a" + std::to_string(i);
         } else {
             int32_t src_offset = ctx.frame_size + static_cast<int32_t>((i - 8) * 4);
             LoadStack(src_offset, "t0", ctx);
-            if (ctx.lsra != nullptr) {
-                SaveResult(param, "t0", ctx);
-            } else {
-                StoreStack(dest_offset, "t0", ctx);
-            }
+            src = "t0";
+        }
+        if (ctx.lsra != nullptr) {
+            // V3：根据 LSRA 结果保存
+            SaveResult(param, src, ctx);
+        } else {
+            // Baseline / V2：保存到栈
+            StoreStack(ctx.stack_slots.at(param), src, ctx);
         }
     }
+
     Visit(func->bbs, ctx);
 
     ctx.live_after = nullptr;
@@ -784,7 +812,16 @@ inline void Visit(const koopa_raw_return_t& ret, Context& ctx) {
     }
     // 函数即将结束，无须写回 SSA 临时结果
     ClearRegCache(ctx);
+    // 恢复 callee-saved 寄存器
+    if (ctx.lsra != nullptr) {
+        for (const auto& reg : ctx.lsra->used_regs) {
+            int32_t offset = ctx.saved_reg_slots.at(reg);
+            LoadStack(offset, reg, ctx);
+        }
+    }
+    // 恢复返回地址
     LoadStack(ctx.ra_offset, "ra", ctx);
+    // 恢复栈指针
     AdjustSp(ctx.frame_size, ctx);
     ctx.out << "  ret\n";
 }
