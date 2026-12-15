@@ -2,7 +2,7 @@
 
 我用 C++17 实现了一个将 SysY 源程序编译成 RV32IM 汇编的编译器。前端用 Flex 和 Bison 构建抽象语法树（AST），中间层处理作用域、常量求值和控制流，生成 Koopa IR。后端通过 libkoopa 读取 IR，再为每个函数分配栈空间和寄存器。
 
-开发过程中，我保留了几种不同的代码生成方式，方便拿同一段程序比较寄存器分配对访存次数和栈帧大小的影响。[寄存器分配开发笔记](doc/regAllocate.md)
+我保留了四种汇编生成配置，可以用同一段程序比较栈槽、局部寄存器缓存和两种线性扫描策略对生成代码的影响。各版的实现思路和汇编对比见[寄存器分配开发笔记](doc/regAllocate.md)。
 
 ## 构建与使用
 
@@ -24,7 +24,7 @@ make INC_DIR=/path/to/koopa/include LIB_DIR=/path/to/koopa/lib
 | --- | --- |
 | `-koopa` | Koopa IR 文本，便于查看基本块、函数调用和数组地址计算 |
 | `-riscv` | 基准 RISC-V 汇编，使用栈槽保存中间结果 |
-| `-perf` | 默认使用活跃性分析和基本块内寄存器缓存，可切换到函数级线性扫描分配 |
+| `-perf` | 默认使用基本块内的寄存器缓存，可通过环境变量启用原版或混合线性扫描分配 |
 
 三个模式都会把 AST 打印到标准输出，`-o` 指定的文件保存 IR 或汇编。构建时可以用 `BUILD_DIR` 自定义输出目录。
 
@@ -37,30 +37,40 @@ make INC_DIR=/path/to/koopa/include LIB_DIR=/path/to/koopa/lib
 
 ## 寄存器分配
 
-### 基本块内的寄存器缓存
+### 用同一个例子比较四种配置
 
-以数组读取为例，基准模式先计算元素地址，把地址写入栈槽，执行下一条 `load` 时再从栈槽取回地址。`-perf` 使用 `t3` 至 `t6` 缓存 Koopa 中间值，下一条指令可以直接使用缓存的地址。读取数组元素本身仍需访问内存。
+在上面的数组传参示例中，基准模式把算出的元素地址写入栈槽，下一条 `load` 再从栈槽取回地址。默认的 `-perf` 用 `t3`～`t6` 缓存中间值，根据 `LiveAfter` 释放用完的寄存器，在调用或跳转前只写回仍活跃的缓存值。
 
-后端根据每条指令的 `LiveAfter` 判断哪些值在后续路径上还会用到。一个值用完后，它占用的缓存寄存器可以直接释放，省去一次栈写入。如果四个寄存器都被活跃值占用，后端按轮转顺序选择一个写回栈槽。遇到函数调用或块间跳转时，只写回仍然活跃的缓存值。
-
-上面的数组传参示例在基准模式下生成 10 条 `lw` 和 11 条 `sw`，在 `-perf` 模式下生成 4 条 `lw` 和 5 条 `sw`。可以用下面的命令复核两个汇编文件中的静态访存指令数，分别为 21 和 9。
+继续运行下面的命令，生成两份函数级线性扫描分配（LSRA）的汇编，并统计四个文件中的 `lw` 和 `sw`。
 
 ```sh
-grep -Ec '^[[:space:]]*(lw|sw)[[:space:]]' build/array.s build/array.perf.s
+SYSY_USE_LSRA=1 ./build/compiler -perf examples/test9.3.c -o build/array.lsra.s
+SYSY_USE_LSRA=1 SYSY_USE_MIXED_LSRA=1 \
+  ./build/compiler -perf examples/test9.3.c -o build/array.mixed.s
+grep -Ec '^[[:space:]]*(lw|sw)[[:space:]]' build/array.s build/array.perf.s build/array.lsra.s build/array.mixed.s
 ```
 
-### 函数级线性扫描分配
+| 配置 | 分配策略 | 示例中的静态 `lw` + `sw` 条数 |
+| --- | --- | ---: |
+| 基准 | 中间结果写回栈槽 | 21 |
+| 局部缓存 | 在基本块内复用 `t3`～`t6` | 9 |
+| 原版 LSRA | 在整个函数内分配 `s0`～`s11` | 11 |
+| 混合 LSRA | 短期值优先用 `t3`～`t6`，跨调用值用 `s0`～`s11` 或栈槽 | 5 |
 
-为了让中间值跨越分支和函数调用，我在后端加入了线性扫描寄存器分配（LSRA）。后端根据活跃区间复用 `s0`～`s11`，为溢出的值分配栈槽。已分到寄存器的 SSA 值可以省去对应的栈槽，局部数组等内存对象仍按实际大小分配空间。
+两种 LSRA 都直接使用分配好的寄存器生成运算指令，并省去寄存器中 SSA 值的独立栈槽。混合模式还会省去叶子函数对返回地址 `ra` 的保存和恢复。例如上面的 `f` 可以直接读取数组元素并返回，栈帧大小为 0。
 
-下面的命令启用 LSRA，并把分配表和栈帧信息写入 `build/cross.log`。
+### 查看跨调用值和栈帧
+
+下面的命令用混合 LSRA 编译 [cross_call.c](examples/cross_call.c)，把分配结果和栈帧信息写入 `build/cross.log`。
 
 ```sh
-SYSY_USE_LSRA=1 SYSY_DUMP_LSRA=1 SYSY_DUMP_STACK=1 \
-  ./build/compiler -perf examples/interval_cross_block.c -o build/cross.s 2>build/cross.log
+SYSY_USE_LSRA=1 SYSY_USE_MIXED_LSRA=1 SYSY_DUMP_LSRA=1 SYSY_DUMP_STACK=1 \
+  ./build/compiler -perf examples/cross_call.c -o build/cross.s 2>build/cross.log
 ```
 
-这个例子计算 `add(getint(), getint() && getint())`。第一个实参要等第二个实参完成短路求值后才能传给 `add`。在 `main` 的分配表里，`v#0 [3, 22] -> s0` 表示这个值在位置 3 到 22 之间占用 `s0`。到位置 23，调用结果就能复用它。
+在 `main` 的 `sum(getint(), getint())` 中，第一次输入需要跨过第二次调用，所以分到 `s0`。第二次输入可以放在 `t3`。日志里的 `Live across calls` 列出跨调用值，`Spilled intervals` 统计溢出区间，`Frame size` 给出对齐后的栈帧大小。
+
+这些环境变量按是否存在来判断。建议像示例一样只给单条命令设置开关。单独设置 `SYSY_DUMP_LSRA` 可以查看分配表，实际按表生成汇编需要同时使用 `-perf` 和 `SYSY_USE_LSRA=1`。
 
 ## 查看控制流图与活跃性
 
@@ -84,6 +94,6 @@ SYSY_DUMP_LIVENESS=1 ./build/compiler -perf examples/liveness_test.c -o build/ex
 | [src/analysis/cfg.cpp](src/analysis/cfg.cpp) | 从基本块的终结指令构建前驱、后继关系，输出控制流图 |
 | [src/analysis/liveness.cpp](src/analysis/liveness.cpp) | 在控制流图上反向迭代计算块级活跃集合，再逆序扫描得到每条指令的 `LiveAfter` |
 | [src/analysis/live_interval.cpp](src/analysis/live_interval.cpp) | 为指令编号，结合操作数和活跃集合构建区间 |
-| [src/backend/linear_scan.cpp](src/backend/linear_scan.cpp) | 按区间起点分配寄存器，处理区间过期和溢出 |
-| [src/backend/riscv.cpp](src/backend/riscv.cpp) | 函数栈帧、调用约定、指令翻译和寄存器缓存 |
+| [src/backend/linear_scan.cpp](src/backend/linear_scan.cpp) | 原版与混合线性扫描分配、寄存器约束和溢出选择 |
+| [src/backend/riscv.cpp](src/backend/riscv.cpp) | 跨调用值分析、栈帧布局、寄存器缓存和指令生成 |
 | [examples/](examples/) | 数组、控制流、跨块传参和寄存器压力测试等示例 |

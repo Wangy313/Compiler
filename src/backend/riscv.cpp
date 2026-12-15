@@ -36,6 +36,7 @@ struct Context {
     const LinearScanResult* lsra = nullptr;         // 当前函数的全局寄存器分配结果
     // callee-saved 寄存器在栈帧中的保存位置
     std::unordered_map<std::string, int32_t> saved_reg_slots;
+    bool save_ra = true;
 };
 
 inline void Visit(const koopa_raw_program_t& program, Context& ctx);
@@ -87,12 +88,23 @@ inline bool HasRegisterLocation(koopa_raw_value_t value, const Context& ctx) {
     return !it->second.IsSpilled();
 }
 
+// 获取 LSRA 分配的物理寄存器
+inline std::string GetAllocatedReg(koopa_raw_value_t value, const Context& ctx) {
+    if (!HasRegisterLocation(value, ctx)) {
+        return "";
+    }
+    const auto& loc = ctx.lsra->locations.at(value);
+    return ctx.lsra->registers.at(loc.reg);
+}
+
 // 计算栈空间
 inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
     ctx.stack_slots.clear();
     ctx.saved_reg_slots.clear();
     ctx.stack_size = 0;
     ctx.outgoing_size = 0;
+
+    bool has_call = false; // 有没有函数调用
 
     size_t max_outgoing_args = 0;
     ClearRegCache(ctx);
@@ -101,6 +113,7 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
         for (size_t j = 0; j < bb->insts.len; j++) {
             auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[j]);
             if (inst->kind.tag == KOOPA_RVT_CALL) {
+                has_call = true;
                 size_t arg_count = inst->kind.data.call.args.len;
                 // 前 8 个参数使用 a0-a7
                 // 超过 8 个的参数使用栈空间
@@ -146,13 +159,23 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
             }
         }
     }
-    // 为 ra 分配空间
-    ctx.ra_offset = ctx.stack_size;
-    ctx.stack_size += 4;
 
-    // 为实际使用的 callee-saved 寄存器分配内存空间
+    // 叶子函数优化
+    bool enable_leaf_opt = ctx.lsra != nullptr && std::getenv("SYSY_USE_MIXED_LSRA") != nullptr;
+    // 非叶子函数需要保存 ra
+    ctx.save_ra = !enable_leaf_opt || has_call;
+    ctx.ra_offset = -1;
+    if (ctx.save_ra) {
+        ctx.ra_offset = ctx.stack_size;
+        ctx.stack_size += 4;
+    }
+
     if (ctx.lsra != nullptr) {
         for (const auto& reg : ctx.lsra->used_regs) {
+            // 仅保存 Callee-saved 寄存器
+            if (reg[0] != 's') {
+                continue;
+            }
             ctx.saved_reg_slots[reg] = ctx.stack_size;
             ctx.stack_size += 4;
         }
@@ -161,6 +184,7 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
     // 保持 16 字节栈帧对齐
     ctx.frame_size = (ctx.stack_size + 15) / 16 * 16;
 
+    // 栈帧调试
     if (std::getenv("SYSY_DUMP_STACK") != nullptr) {
         std::cerr << "Function: " << func->name << "\n"
                   << "  Stack slots: " << ctx.stack_slots.size() << "\n"
@@ -168,6 +192,7 @@ inline void AllocateStackSlots(const koopa_raw_function_t& func, Context& ctx) {
                   << "  Frame size: " << ctx.frame_size << " bytes\n"
                   << "  Outgoing size: " << ctx.outgoing_size << " bytes\n"
                   << "  Saved registers: " << ctx.saved_reg_slots.size() << "\n";
+        std::cerr << "  Save ra: " << (ctx.save_ra ? "yes" : "no") << "\n";
     }
 }
 
@@ -362,6 +387,29 @@ inline void LoadValue(koopa_raw_value_t value, const std::string& dest, Context&
     LoadStack(it->second, dest, ctx);
 }
 
+// 获取操作数所在寄存器
+inline std::string GetOperandReg(koopa_raw_value_t value, const std::string& fallback,
+                                 Context& ctx) {
+    // 优先使用 LSRA 分配的寄存器
+    std::string reg = GetAllocatedReg(value, ctx);
+    if (!reg.empty()) {
+        return reg;
+    }
+    // 常量或者栈上的 Value
+    LoadValue(value, fallback, ctx);
+    return fallback;
+}
+
+// 获取计算结果的目标寄存器
+inline std::string GetResultReg(koopa_raw_value_t result, const std::string& fallback,
+                                const Context& ctx) {
+    std::string reg = GetAllocatedReg(result, ctx);
+    if (!reg.empty()) {
+        return reg;
+    }
+    return fallback;
+}
+
 // 获取全局变量名称
 inline std::string GetGlobalName(koopa_raw_value_t value) {
     if (value == nullptr || value->name == nullptr || value->name[0] != '@') {
@@ -399,6 +447,18 @@ inline void LoadAddress(koopa_raw_value_t value, const std::string& dest, Contex
         break;
     }
     }
+}
+
+inline std::string GetAddressReg(koopa_raw_value_t value, const std::string& fallback,
+                                 Context& ctx) {
+    // 优先使用已经分配好的物理寄存器
+    std::string reg = GetAllocatedReg(value, ctx);
+    if (!reg.empty()) {
+        return reg;
+    }
+    // 否则通过原有逻辑获取地址
+    LoadAddress(value, fallback, ctx);
+    return fallback;
 }
 
 // 生成全局对象的初始化数据
@@ -511,6 +571,34 @@ inline void Visit(const koopa_raw_slice_t& slice, Context& ctx) {
     }
 }
 
+// 收集所有跨函数调用的活跃 Value
+inline analysis::ValueSet CollectLiveAcrossCalls(const analysis::LivenessResult& liveness) {
+
+    analysis::ValueSet live_across_calls;
+
+    // 遍历所有指令及其 LiveAfter 集合
+    for (const auto& entry : liveness.live_after) {
+
+        auto inst = entry.first;
+        const auto& live_after = entry.second;
+
+        // 只处理 Call 指令
+        if (inst->kind.tag != KOOPA_RVT_CALL) {
+            continue;
+        }
+        // 收集函数调用结束后仍然活跃的 Value
+        for (auto value : live_after) {
+            // 排除 Call 自己定义的返回值
+            if (value == inst) {
+                continue;
+            }
+            live_across_calls.insert(value);
+        }
+    }
+
+    return live_across_calls;
+}
+
 // 函数
 inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     if (func->bbs.len == 0) {
@@ -549,9 +637,30 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
                     analysis::DumpLiveIntervals(cfg, intervals, std::cerr);
                 }
                 if (dump_lsra || use_lsra) {
-                    allocation = AllocateLinearScan(intervals);
+                    auto live_across_calls = CollectLiveAcrossCalls(liveness);
+
+                    // 通过环境变量选择分配策略
+                    bool use_mixed_lsra = std::getenv("SYSY_USE_MIXED_LSRA") != nullptr;
+                    if (use_mixed_lsra) {
+                        allocation = AllocateMixedLinearScan(intervals, live_across_calls);
+                    } else {
+                        allocation = AllocateLinearScan(intervals);
+                    }
+                    if (dump_lsra) {
+                        std::cerr << "[LSRA] Strategy: " << (use_mixed_lsra ? "Mixed" : "Original")
+                                  << "\n";
+                    }
                     if (dump_lsra) {
                         DumpLinearScan(intervals, allocation, std::cerr);
+                        std::cerr << "Live across calls:\n";
+                        for (const auto& interval : intervals.intervals) {
+                            if (live_across_calls.count(interval.value)) {
+                                std::cerr << "  " << interval.name << " [" << interval.start << ", "
+                                          << interval.end << "]\n";
+                            }
+                        }
+                        std::cerr << "Total cross-call values: " << live_across_calls.size()
+                                  << "\n";
                     }
                 }
             }
@@ -571,11 +680,16 @@ inline void Visit(const koopa_raw_function_t& func, Context& ctx) {
     ctx.func_name = name;              // 记录当前函数名称
     ctx.out << "  .globl " << name << "\n";
     ctx.out << name << ":\n";
-    AdjustSp(-ctx.frame_size, ctx);       // 分配栈帧
-    StoreStack(ctx.ra_offset, "ra", ctx); // 保存 ra
-    // 保存当前函数使用的 callee-saved 寄存器
+    AdjustSp(-ctx.frame_size, ctx); // 分配栈帧
+    if (ctx.save_ra) {              // 保存ra
+        StoreStack(ctx.ra_offset, "ra", ctx);
+    }
+    // 保存当前函数使用的 Callee-saved 寄存器
     if (ctx.lsra != nullptr) {
         for (const auto& reg : ctx.lsra->used_regs) {
+            if (reg[0] != 's') {
+                continue;
+            }
             int32_t offset = ctx.saved_reg_slots.at(reg);
             StoreStack(offset, reg, ctx);
         }
@@ -674,65 +788,85 @@ inline void Visit(const koopa_raw_value_t& value, Context& ctx) {
 
 // getelemptr：计算数组元素的地址
 inline void Visit(const koopa_raw_get_elem_ptr_t& gep, koopa_raw_value_t result, Context& ctx) {
-    LoadAddress(gep.src, "t0", ctx); // 获取数组基地址
-    LoadValue(gep.index, "t1", ctx); // 获取数组下标
-    auto src_type = gep.src->ty;     // 获取源指针的类型
+    auto src_type = gep.src->ty; // 获取源指针的类型
     if (src_type->tag != KOOPA_RTT_POINTER) {
         throw std::runtime_error("Invalid getelemptr pointer type");
     }
+
     auto array_type = src_type->data.pointer.base; // 获取指针指向的数组类型
     if (array_type->tag != KOOPA_RTT_ARRAY) {
         throw std::runtime_error("Invalid getelemptr array type");
     }
+
     auto elem_type = array_type->data.array.base; // 计算数组元素的大小
     int32_t elem_size = GetTypeSize(elem_type);
-    ctx.out << "  li t2, " << elem_size << "\n"; // 计算下标对应的字节偏移
-    ctx.out << "  mul t1, t1, t2\n";
-    ctx.out << "  add t0, t0, t1\n"; // 计算最终地址
-    SaveResult(result, "t0", ctx);
+
+    std::string base = GetAddressReg(gep.src, "t0", ctx);    // 获取数组基地址
+    std::string index = GetOperandReg(gep.index, "t1", ctx); // 获取数组索引
+    std::string dest = GetResultReg(result, "t0", ctx);      // 获取目标寄存器
+
+    ctx.out << "  li t2, " << elem_size << "\n"; // 计算元素偏移
+    ctx.out << "  mul t1, " << index << ", t2\n";
+
+    // 计算最终地址
+    ctx.out << "  add " << dest << ", " << base << ", t1\n";
+
+    SaveResult(result, dest, ctx);
 }
 
 // getptr：计算指针偏移后的地址
 inline void Visit(const koopa_raw_get_ptr_t& getptr, koopa_raw_value_t result, Context& ctx) {
-    LoadAddress(getptr.src, "t0", ctx); // 获取源指针
-    LoadValue(getptr.index, "t1", ctx); // 获取下标
-    auto src_type = getptr.src->ty;     // 检查源类型是否为指针
+    auto src_type = getptr.src->ty; // 检查源类型是否为指针
     if (src_type->tag != KOOPA_RTT_POINTER) {
         throw std::runtime_error("Invalid getptr source type");
     }
+
     auto base_type = src_type->data.pointer.base; // 获取指针指向的类型
     int32_t elem_size = GetTypeSize(base_type);   // 计算指针偏移的步长
-    ctx.out << "  li t2, " << elem_size << "\n";  // 计算字节偏移
-    ctx.out << "  mul t1, t1, t2\n";
-    ctx.out << "  add t0, t0, t1\n"; // 计算目标地址
-    SaveResult(result, "t0", ctx);
+
+    std::string base = GetAddressReg(getptr.src, "t0", ctx); // 获取基地址寄存器
+
+    std::string index = GetOperandReg(getptr.index, "t1", ctx); // 获取索引寄存器
+
+    std::string dest = GetResultReg(result, "t0", ctx); // 获取结果寄存器
+
+    // 计算偏移量
+    ctx.out << "  li t2, " << elem_size << "\n";
+    ctx.out << "  mul t1, " << index << ", t2\n";
+
+    // 计算最终地址
+    ctx.out << "  add " << dest << ", " << base << ", t1\n";
+
+    SaveResult(result, dest, ctx);
 }
 
 // 加载指令
 inline void Visit(const koopa_raw_load_t& load, koopa_raw_value_t result, Context& ctx) {
-    LoadAddress(load.src, "t1", ctx); // 获取源地址
-    ctx.out << "  lw t0, 0(t1)\n";    // 读取地址所指向的数据
-    SaveResult(result, "t0", ctx);
+    LoadAddress(load.src, "t1", ctx);
+    std::string dest = GetResultReg(result, "t0", ctx);
+    ctx.out << "  lw " << dest << ", 0(t1)\n";
+    SaveResult(result, dest, ctx);
 }
 
-// 写入指令
+// 写入内存指令
 inline void Visit(const koopa_raw_store_t& store, Context& ctx) {
-    LoadValue(store.value, "t0", ctx);  // 获取需要写入的数据
-    LoadAddress(store.dest, "t1", ctx); // 获取目标内存地址
-    ctx.out << "  sw t0, 0(t1)\n";      // 写入内存
+    std::string src = GetOperandReg(store.value, "t0", ctx);
+    LoadAddress(store.dest, "t1", ctx);
+    ctx.out << "  sw " << src << ", 0(t1)\n";
 }
 
 // 条件跳转指令
 inline void Visit(const koopa_raw_branch_t& branch, Context& ctx) {
     assert(branch.true_args.len == 0);
     assert(branch.false_args.len == 0);
-    LoadValue(branch.cond, "t0", ctx); // 将条件表达式的结果加载到 t0
+    // 直接获取条件值所在的寄存器
+    std::string cond = GetOperandReg(branch.cond, "t0", ctx);
     FlushRegCache(ctx);
-    std::string true_name = branch.true_bb->name + 1;   // 获取真分支基本块名称
-    std::string false_name = branch.false_bb->name + 1; // 获取假分支基本块名称
-    ctx.out << "  bnez t0, .L" << ctx.func_name << "_" << true_name
-            << "\n"; // 条件非零，跳转到真分支
-    ctx.out << "  j .L" << ctx.func_name << "_" << false_name << "\n"; // 条件为零，跳转到假分支
+    std::string true_name = branch.true_bb->name + 1;
+    std::string false_name = branch.false_bb->name + 1;
+    // 直接使用实际条件寄存器
+    ctx.out << "  bnez " << cond << ", .L" << ctx.func_name << "_" << true_name << "\n";
+    ctx.out << "  j .L" << ctx.func_name << "_" << false_name << "\n";
 }
 
 // 无条件跳转指令
@@ -743,66 +877,80 @@ inline void Visit(const koopa_raw_jump_t& jump, Context& ctx) {
     ctx.out << "  j .L" << ctx.func_name << "_" << name << "\n";
 }
 
-// 求二元表达式
+// 二元表达式
 inline void Visit(const koopa_raw_binary_t& binary, koopa_raw_value_t result, Context& ctx) {
-    std::string dest = "t0"; // 固定使用 t0 保存当前计算结果
-    LoadValue(binary.lhs, "a0", ctx);
-    LoadValue(binary.rhs, "a1", ctx);
+
+    // 获取实际操作数寄存器
+    std::string lhs = GetOperandReg(binary.lhs, "a0", ctx);
+
+    std::string rhs = GetOperandReg(binary.rhs, "a1", ctx);
+
+    // 获取实际结果寄存器
+    std::string dest = GetResultReg(result, "t0", ctx);
+
     switch (binary.op) {
+
     case KOOPA_RBO_ADD:
-        ctx.out << "  add " << dest << ", a0, a1\n";
+        ctx.out << "  add " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     case KOOPA_RBO_SUB:
-        ctx.out << "  sub " << dest << ", a0, a1\n";
+        ctx.out << "  sub " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     case KOOPA_RBO_MUL:
-        ctx.out << "  mul " << dest << ", a0, a1\n";
+        ctx.out << "  mul " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     case KOOPA_RBO_DIV:
-        ctx.out << "  div " << dest << ", a0, a1\n";
+        ctx.out << "  div " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     case KOOPA_RBO_MOD:
-        ctx.out << "  rem " << dest << ", a0, a1\n";
+        ctx.out << "  rem " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
-    // a0 < a1
+
     case KOOPA_RBO_LT:
-        ctx.out << "  slt " << dest << ", a0, a1\n";
+        ctx.out << "  slt " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
-    // a0 > a1 等价于 a1 < a0
+
     case KOOPA_RBO_GT:
-        ctx.out << "  slt " << dest << ", a1, a0\n";
+        ctx.out << "  slt " << dest << ", " << rhs << ", " << lhs << "\n";
         break;
-    // a0 <= a1 等价于 !(a1 < a0)
+
     case KOOPA_RBO_LE:
-        ctx.out << "  slt " << dest << ", a1, a0\n";
+        ctx.out << "  slt " << dest << ", " << rhs << ", " << lhs << "\n";
         ctx.out << "  seqz " << dest << ", " << dest << "\n";
         break;
-    // a0 >= a1 等价于 !(a0 < a1)
+
     case KOOPA_RBO_GE:
-        ctx.out << "  slt " << dest << ", a0, a1\n";
+        ctx.out << "  slt " << dest << ", " << lhs << ", " << rhs << "\n";
         ctx.out << "  seqz " << dest << ", " << dest << "\n";
         break;
-    // a0 == a1
+
     case KOOPA_RBO_EQ:
-        ctx.out << "  xor " << dest << ", a0, a1\n";
+        ctx.out << "  xor " << dest << ", " << lhs << ", " << rhs << "\n";
         ctx.out << "  seqz " << dest << ", " << dest << "\n";
         break;
-    // a0 != a1
+
     case KOOPA_RBO_NOT_EQ:
-        ctx.out << "  xor " << dest << ", a0, a1\n";
+        ctx.out << "  xor " << dest << ", " << lhs << ", " << rhs << "\n";
         ctx.out << "  snez " << dest << ", " << dest << "\n";
         break;
-    // IR 层已经把逻辑操作数转换成 0/1
+
     case KOOPA_RBO_AND:
-        ctx.out << "  and " << dest << ", a0, a1\n";
+        ctx.out << "  and " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     case KOOPA_RBO_OR:
-        ctx.out << "  or " << dest << ", a0, a1\n";
+        ctx.out << "  or " << dest << ", " << lhs << ", " << rhs << "\n";
         break;
+
     default:
         throw std::runtime_error("Unsupported binary operator");
     }
-    SaveResult(result, dest, ctx); // 保存结果
+
+    SaveResult(result, dest, ctx);
 }
 
 // 返回语句指令
@@ -812,15 +960,20 @@ inline void Visit(const koopa_raw_return_t& ret, Context& ctx) {
     }
     // 函数即将结束，无须写回 SSA 临时结果
     ClearRegCache(ctx);
-    // 恢复 callee-saved 寄存器
+    // 恢复 Callee-saved 寄存器
     if (ctx.lsra != nullptr) {
         for (const auto& reg : ctx.lsra->used_regs) {
+            if (reg[0] != 's') {
+                continue;
+            }
             int32_t offset = ctx.saved_reg_slots.at(reg);
             LoadStack(offset, reg, ctx);
         }
     }
-    // 恢复返回地址
-    LoadStack(ctx.ra_offset, "ra", ctx);
+    // 仅恢复之前保存过的 ra
+    if (ctx.save_ra) {
+        LoadStack(ctx.ra_offset, "ra", ctx);
+    }
     // 恢复栈指针
     AdjustSp(ctx.frame_size, ctx);
     ctx.out << "  ret\n";

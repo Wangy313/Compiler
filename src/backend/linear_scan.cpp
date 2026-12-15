@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <ostream>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 
 namespace riscv_backend {
 
@@ -137,6 +139,130 @@ LinearScanResult AllocateLinearScan(const analysis::LiveIntervalResult& interval
     for (std::size_t i = 0; i < reg_count; ++i) {
         if (used[i]) {
             result.used_regs.push_back(result.registers[i]);
+        }
+    }
+
+    return result;
+}
+
+LinearScanResult
+AllocateMixedLinearScan(const analysis::LiveIntervalResult& intervals,
+                        const std::unordered_set<koopa_raw_value_t>& live_across_calls) {
+
+    LinearScanResult result;
+
+    // 1. 初始化混合寄存器池
+    result.registers = {"t3", "t4", "t5", "t6", "s0", "s1", "s2",  "s3",
+                        "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"};
+
+    constexpr int caller_count = 4;
+
+    const int reg_count = static_cast<int>(result.registers.size());
+
+    struct ActiveInterval {
+        const analysis::LiveInterval* interval;
+        int reg;
+    };
+
+    std::vector<ActiveInterval> active;
+    std::vector<bool> occupied(reg_count, false);
+
+    // 2. 初始化活跃区间
+    std::vector<const analysis::LiveInterval*> ordered;
+
+    for (const auto& interval : intervals.intervals) {
+        ordered.push_back(&interval);
+        // 默认分配到栈
+        result.locations[interval.value].reg = -1;
+    }
+
+    // 按照区间开始位置排序
+    std::stable_sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) {
+        if (a->start != b->start) {
+            return a->start < b->start;
+        }
+        return a->end < b->end;
+    });
+
+    // 3. 判断寄存器是否满足分配约束
+    auto is_allowed = [&](koopa_raw_value_t value, int reg) {
+        bool crosses_call = live_across_calls.count(value) != 0;
+        // 跨调用 Value 不能使用 Caller-saved
+        if (crosses_call && reg < caller_count) {
+            return false;
+        }
+        return true;
+    };
+
+    // 4. 线性扫描
+    for (const auto* current : ordered) {
+        // 4.1 回收已经结束的活跃区间
+        for (auto it = active.begin(); it != active.end();) {
+            if (it->interval->end < current->start) {
+                occupied[it->reg] = false;
+                it = active.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // 4.2 寻找满足约束的空闲寄存器
+        int free_reg = -1;
+        for (int reg = 0; reg < reg_count; ++reg) {
+            if (!occupied[reg] && is_allowed(current->value, reg)) {
+                free_reg = reg;
+                break;
+            }
+        }
+
+        // 4.3 分配空闲寄存器
+        if (free_reg != -1) {
+            result.locations[current->value].reg = free_reg;
+            occupied[free_reg] = true;
+            active.push_back({current, free_reg});
+            continue;
+        }
+
+        // 4.4 寻找合法的 Spill victim
+        auto victim = active.end();
+        for (auto it = active.begin(); it != active.end(); ++it) {
+            // 当前 Value 必须能够使用 victim 的寄存器
+            if (!is_allowed(current->value, it->reg)) {
+                continue;
+            }
+            // 选择结束位置最远的区间
+            if (victim == active.end() || it->interval->end > victim->interval->end) {
+                victim = it;
+            }
+        }
+
+        // 4.5 决定 Spill 对象
+        if (victim != active.end() && victim->interval->end > current->end) {
+            int reg = victim->reg;
+            // victim 的整个区间分配到栈
+            result.locations[victim->interval->value].reg = -1;
+            // 当前 Value 获得物理寄存器
+            result.locations[current->value].reg = reg;
+            active.erase(victim);
+            active.push_back({current, reg});
+        } else {
+            // 当前 Value 分配到栈
+            result.locations[current->value].reg = -1;
+        }
+    }
+
+    // 5. 统计最终实际使用的物理寄存器
+    std::vector<bool> used(reg_count, false);
+    for (const auto& entry : result.locations) {
+        const auto& loc = entry.second;
+        if (!loc.IsSpilled()) {
+            used[loc.reg] = true;
+        }
+    }
+
+    for (int reg = 0; reg < reg_count; ++reg) {
+        if (used[reg]) {
+            result.used_regs.push_back(result.registers[reg]);
         }
     }
 

@@ -34,6 +34,11 @@ struct LinearScanResult {
 LinearScanResult AllocateLinearScan(const analysis::LiveIntervalResult& intervals,
                                     std::size_t reg_count = 12);
 
+// 支持 Caller-saved 与 Callee-saved 的混合线性扫描
+LinearScanResult
+AllocateMixedLinearScan(const analysis::LiveIntervalResult& intervals,
+                        const std::unordered_set<koopa_raw_value_t>& live_across_calls);
+
 // 打印寄存器分配结果
 void DumpLinearScan(const analysis::LiveIntervalResult& intervals, const LinearScanResult& result,
                     std::ostream& out);
