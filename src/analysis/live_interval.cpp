@@ -28,8 +28,7 @@ LiveIntervalResult BuildLiveIntervals(const ControlFlowGraph& cfg, const Livenes
     };
 
     // 函数参数统一在位置 0 定义
-    for (size_t i = 0; i < cfg.function->params.len; ++i) {
-        auto param = reinterpret_cast<koopa_raw_value_t>(cfg.function->params.buffer[i]);
+    for (auto param : cfg.params) {
         record(param, 0);
     }
 
@@ -37,8 +36,7 @@ LiveIntervalResult BuildLiveIntervals(const ControlFlowGraph& cfg, const Livenes
     Position pos = 2;
 
     for (auto bb : cfg.blocks) {
-        for (size_t i = 0; i < bb->insts.len; ++i) {
-            auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[i]);
+        for (auto inst : cfg.nodes.at(bb).instructions) {
             result.positions.emplace(inst, InstructionPosition{pos, pos + 1});
             // 初始区间为 [def, def]
             record(inst, pos + 1);
@@ -58,8 +56,7 @@ LiveIntervalResult BuildLiveIntervals(const ControlFlowGraph& cfg, const Livenes
 
     // 再次遍历所有基本块
     for (auto bb : cfg.blocks) {
-        for (size_t i = 0; i < bb->insts.len; ++i) {
-            auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[i]);
+        for (auto inst : cfg.nodes.at(bb).instructions) {
             const auto& p = result.positions.at(inst);
             // 处理当前指令读取的操作数
             for (auto operand : GetOperands(inst)) {
@@ -94,8 +91,9 @@ void DumpLiveIntervals(const ControlFlowGraph& cfg, const LiveIntervalResult& re
     out << "LiveIntervals: " << (cfg.function->name ? cfg.function->name : "<unnamed>") << '\n';
     for (auto bb : cfg.blocks) {
         out << "BasicBlock: " << (bb->name ? bb->name : "<unnamed>") << '\n';
-        for (std::size_t i = 0; i < bb->insts.len; ++i) {
-            auto inst = reinterpret_cast<koopa_raw_value_t>(bb->insts.buffer[i]);
+        const auto& instructions = cfg.nodes.at(bb).instructions;
+        for (std::size_t i = 0; i < instructions.size(); ++i) {
+            auto inst = instructions[i];
             const auto& p = result.positions.at(inst);
             out << "  I" << i << " use=" << p.use << " def=" << p.def << '\n';
         }

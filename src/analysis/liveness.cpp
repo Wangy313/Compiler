@@ -10,18 +10,6 @@
 namespace analysis {
 namespace {
 
-// 从存放 Koopa 值的切片中取出第 i 个值，供调用方访问指令或函数参数。
-koopa_raw_value_t At(const koopa_raw_slice_t& slice, std::size_t i) {
-    return reinterpret_cast<koopa_raw_value_t>(slice.buffer[i]);
-}
-
-// 将切片中的值按原顺序追加到操作数列表，用于收集 call 的所有实参。
-void AddSlice(std::vector<koopa_raw_value_t>& operands, const koopa_raw_slice_t& slice) {
-    for (std::size_t i = 0; i < slice.len; ++i) {
-        operands.push_back(At(slice, i));
-    }
-}
-
 // 收集指令读取且需要跟踪的值，并去重。例如 add %x, %x 只把 %x 计入集合一次。
 ValueSet TrackedOperands(koopa_raw_value_t inst) {
     ValueSet result;
@@ -71,49 +59,39 @@ bool IsTrackedValue(koopa_raw_value_t value) {
     }
 }
 
-// 按指令种类提取它读取的原始操作数。例如 store %x, %p 同时读取待写入的值和目标地址。
+// 旧优化和活跃性仍只接受已经消解的控制流。通用 IR 遍历使用 GetAllOperands。
 std::vector<koopa_raw_value_t> GetOperands(koopa_raw_value_t inst) {
     const auto& k = inst->kind;
-    std::vector<koopa_raw_value_t> operands;
-    switch (k.tag) {
-    case KOOPA_RVT_ALLOC:
-        break;
-    case KOOPA_RVT_BINARY:
-        operands = {k.data.binary.lhs, k.data.binary.rhs};
-        break;
-    case KOOPA_RVT_LOAD:
-        operands = {k.data.load.src};
-        break;
-    case KOOPA_RVT_STORE:
-        operands = {k.data.store.value, k.data.store.dest};
-        break;
-    case KOOPA_RVT_GET_PTR:
-        operands = {k.data.get_ptr.src, k.data.get_ptr.index};
-        break;
-    case KOOPA_RVT_GET_ELEM_PTR:
-        operands = {k.data.get_elem_ptr.src, k.data.get_elem_ptr.index};
-        break;
-    case KOOPA_RVT_CALL:
-        AddSlice(operands, k.data.call.args);
-        break;
-    case KOOPA_RVT_BRANCH:
-        operands.push_back(k.data.branch.cond);
-        // 与当前 RISC-V 后端一致：暂不支持基本块参数。
-        if (k.data.branch.true_args.len || k.data.branch.false_args.len)
-            throw std::runtime_error("Liveness: branch arguments not supported");
-        break;
-    case KOOPA_RVT_JUMP:
-        if (k.data.jump.args.len)
-            throw std::runtime_error("Liveness: jump arguments not supported");
-        break;
-    case KOOPA_RVT_RETURN:
-        if (k.data.ret.value)
-            operands.push_back(k.data.ret.value);
-        break;
-    default:
-        throw std::runtime_error("Liveness: unsupported instruction");
+    if (k.tag == KOOPA_RVT_BRANCH && (k.data.branch.true_args.len || k.data.branch.false_args.len))
+        throw std::runtime_error("Liveness: branch arguments not supported");
+    if (k.tag == KOOPA_RVT_JUMP && k.data.jump.args.len)
+        throw std::runtime_error("Liveness: jump arguments not supported");
+    return GetAllOperands(inst);
+}
+
+// 只跟踪地址仅用于直接 load/store 的局部 i32，调用无法修改这些对象。
+ValueSet FindLocalScalars(const ControlFlowGraph& cfg) {
+    ValueSet scalars;
+    for (auto bb : cfg.blocks) {
+        for (auto inst : cfg.nodes.at(bb).instructions) {
+            if (inst->kind.tag == KOOPA_RVT_ALLOC &&
+                inst->ty->data.pointer.base->tag == KOOPA_RTT_INT32)
+                scalars.insert(inst);
+        }
     }
-    return operands;
+    for (auto bb : cfg.blocks) {
+        for (auto inst : cfg.nodes.at(bb).instructions) {
+            if (inst->kind.tag == KOOPA_RVT_LOAD)
+                continue;
+            if (inst->kind.tag == KOOPA_RVT_STORE) {
+                scalars.erase(inst->kind.data.store.value);
+                continue;
+            }
+            for (auto operand : GetOperands(inst))
+                scalars.erase(operand);
+        }
+    }
+    return scalars;
 }
 
 // 沿函数的控制流图反向传播活跃集合，求出块入口、块出口以及每条指令执行后仍需保留的值。
@@ -122,12 +100,11 @@ LivenessResult AnalyzeLiveness(const ControlFlowGraph& cfg) {
 
     // 顺序扫描基本块，构建 USE / DEF。
     for (auto bb : cfg.blocks) {
-        if (bb->params.len) {
+        if (!GetBlockParams(cfg, bb).empty()) {
             throw std::runtime_error("Liveness: block parameters not supported");
         }
         auto& info = result.blocks[bb];
-        for (std::size_t i = 0; i < bb->insts.len; ++i) {
-            auto inst = At(bb->insts, i);
+        for (auto inst : cfg.nodes.at(bb).instructions) {
             // 计算USE
             for (auto operand : TrackedOperands(inst)) {
                 if (info.def.find(operand) == info.def.end()) { // 判断有没有被def
@@ -171,8 +148,9 @@ LivenessResult AnalyzeLiveness(const ControlFlowGraph& cfg) {
     // 从 LiveOut 出发逆序扫描，得到每条指令执行后的活跃集合。
     for (auto bb : cfg.blocks) {
         ValueSet live = result.blocks.at(bb).live_out;
-        for (std::size_t i = bb->insts.len; i > 0; --i) {
-            auto inst = At(bb->insts, i - 1);
+        const auto& instructions = cfg.nodes.at(bb).instructions;
+        for (auto it = instructions.rbegin(); it != instructions.rend(); ++it) {
+            auto inst = *it;
             // 先把当前集合存下来。此时集合里装的就是“执行完这条指令后的活跃变量”
             result.live_after.emplace(inst, live);
             // 倒推一步：这条指令如果定义了某个变量，那在它执行前，这个变量还没出生，把它从集合里删掉。
@@ -199,11 +177,11 @@ void DumpLiveness(const ControlFlowGraph& cfg, const LivenessResult& result, std
         std::string name = value->name ? value->name : "v#" + std::to_string(names.size());
         names.emplace(value, std::move(name));
     };
-    for (std::size_t i = 0; i < cfg.function->params.len; ++i)
-        record(At(cfg.function->params, i));
+    for (auto param : cfg.params)
+        record(param);
     for (auto bb : cfg.blocks)
-        for (std::size_t i = 0; i < bb->insts.len; ++i)
-            record(At(bb->insts, i));
+        for (auto inst : cfg.nodes.at(bb).instructions)
+            record(inst);
 
     out << "Liveness: " << (cfg.function->name ? cfg.function->name : "<unnamed>") << '\n';
     for (auto bb : cfg.blocks) {
@@ -218,8 +196,9 @@ void DumpLiveness(const ControlFlowGraph& cfg, const LivenessResult& result, std
         out << "\n  LiveOut = ";
         DumpSet(info.live_out, names, out);
         out << '\n';
-        for (std::size_t i = 0; i < bb->insts.len; ++i) {
-            auto inst = At(bb->insts, i);
+        const auto& instructions = cfg.nodes.at(bb).instructions;
+        for (std::size_t i = 0; i < instructions.size(); ++i) {
+            auto inst = instructions[i];
             out << "  I" << i << " def=";
             if (IsTrackedValue(inst))
                 out << names.at(inst);

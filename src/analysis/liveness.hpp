@@ -11,6 +11,9 @@ namespace analysis {
 
 using ValueSet = std::unordered_set<koopa_raw_value_t>;
 
+// 地址未逃逸且仅由直接 load/store 访问的局部整数。
+ValueSet FindLocalScalars(const ControlFlowGraph& cfg);
+
 struct BlockLiveness {
     ValueSet use;
     ValueSet def;
@@ -29,7 +32,7 @@ struct LivenessResult {
 // 判断一个 Koopa 值是否参与活跃性分析。跟踪 i32 或指针类型的函数形参，
 bool IsTrackedValue(koopa_raw_value_t value);
 
-// 返回指令执行时用到的原始操作数。例如 store %x, %p 同时使用待写入的值 %x
+// 后端及旧优化使用的无边实参接口。枚举带参 SSA 指令请用 GetAllOperands。
 std::vector<koopa_raw_value_t> GetOperands(koopa_raw_value_t inst);
 
 // 分析一个函数的控制流图。先统计每个块中先于定义使用的值（use）和块内定义的值（def），
